@@ -354,7 +354,7 @@ class StatelessFrankaToolkit(FrankaToolkit):
             goal_quat = goal_rot.as_quat().tolist()
 
         if hasattr(self._primitives.env, "move_pose"):
-            self._check_cancelled()
+            self.raise_if_cancelled()
             data = self._primitives.env.move_pose(
                 destination.tolist(), quaternion_xyzw=goal_quat
             )

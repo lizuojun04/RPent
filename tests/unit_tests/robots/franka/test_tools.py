@@ -709,6 +709,46 @@ def test_back_project_native_resolution_depth_and_plane_fallback(tmp_path: Path)
         set_robot_config_path(None)
 
 
+def test_stateless_move_pose_dispatches_native_pose(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from robots.franka.stateless import StatelessFrankaToolkit
+    from rpent.dashboard.events import NullDashboardEventSink
+
+    class NativeEnv(FakeEnv):
+        meta = {"backend": "native_fr3"}
+        move_pose = Mock(return_value={"ok": True})
+
+        def get_robot_state(self):
+            return {"raw_base_state": super().get_robot_state()}
+
+    env = NativeEnv()
+    monkeypatch.setattr("robots.franka.toolkit.fingerprint", lambda: {})
+    monkeypatch.setattr("rpent.utils.logging._output_dir", tmp_path)
+    toolkit = StatelessFrankaToolkit(
+        runtime_kwargs={
+            "env": env,
+            "task_description": "align with the handle",
+            "stateless_grounder": None,
+        },
+        dashboard_events=NullDashboardEventSink(),
+        memory=None,
+        state_output_dir=tmp_path,
+    )
+    try:
+        xyz = [0.52, 0.0, 0.2]
+        result = toolkit.execute_tool(
+            "move_pose", {"position_xyz": xyz, "target_yaw": np.pi / 2}
+        )
+        assert not result.is_error
+        env.move_pose.assert_called_once_with(
+            xyz, quaternion_xyzw=pytest.approx([0, 0, 2**-0.5, 2**-0.5])
+        )
+        assert not env.moves and not env.rotations
+    finally:
+        toolkit.close()
+
+
 def test_stateless_move_pose_with_orientation_and_symmetry(tmp_path, monkeypatch):
     from scipy.spatial.transform import Rotation
 
