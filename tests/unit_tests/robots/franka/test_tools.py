@@ -352,8 +352,16 @@ def test_stateless_observations_and_replan(tmp_path, monkeypatch):
     try:
         monkeypatch.setattr("rpent.utils.logging._output_dir", tmp_path)
         tools = {item.name: item for item in toolkit.list_tools()}
-        assert set(tools["move_pose"].input_schema["properties"]) == {"position_xyz"}
+        assert set(tools["move_pose"].input_schema["properties"]) == {
+            "position_xyz",
+            "quaternion_xyzw",
+            "target_yaw",
+        }
         assert "query" not in tools["move_pose"].description
+        # Redundant legacy tools should not clutter the stateless tool surface.
+        assert "open_gripper" not in tools
+        assert "close_gripper" not in tools
+        assert "back_project" not in tools
         initial = toolkit.execute_tool("observe", {})
         assert not initial.is_error
         assert initial.data["state"]["task"] == "lift"
@@ -383,11 +391,14 @@ def test_stateless_observations_and_replan(tmp_path, monkeypatch):
         np.testing.assert_allclose(env.moves[0], [0.01, 0, 0])
         assert not toolkit.execute_tool("set_gripper", {"open": False}).is_error
         assert env.gripper_open is False
+        assert not toolkit.execute_tool("set_gripper", {"mode": "open"}).is_error
+        assert env.gripper_open is True
+        assert not toolkit.execute_tool("set_gripper", {"mode": "close"}).is_error
+        assert env.gripper_open is False
         monkeypatch.setattr(env, "set_gripper", lambda **_: {"ok": False})
         for name, args in (
             ("set_gripper", {"open": True}),
-            ("open_gripper", {}),
-            ("close_gripper", {}),
+            ("set_gripper", {"mode": "close"}),
         ):
             result = toolkit.execute_tool(name, args)
             assert result.is_error
@@ -594,5 +605,157 @@ def test_native_stateless_reference_grasp_latch_and_ground(tmp_path, monkeypatch
         assert not toolkit.execute_tool(
             "move_delta", {"delta_xyz": [0, 0, 0.01]}
         ).is_error
+    finally:
+        toolkit.close()
+
+
+def test_back_project_robust_window_recovers_holes_and_rejects_flying_pixels(
+    tmp_path: Path,
+):
+    state = EnvState(tmp_path)
+    depth = np.full((10, 10), 0.85, dtype=np.float32)  # Background table at 0.85m
+    # Foreground object (e.g. corn) occupies rows 3..6, cols 3..6 at 0.55m
+    depth[3:7, 3:7] = 0.55
+    # Center click sits on a ToF zero hole!
+    depth[5, 5] = 0.0
+    # Add one stray near flying pixel inside the 5x5 patch at 0.15m
+    depth[4, 4] = 0.15
+    with state.record_step(
+        state={"raw_base_state": {"tcp_pose": [0, 0, 0, 0, 0, 0, 1]}}
+    ) as step:
+        state.save("wrist_depth.npy", depth, step=step)
+        state.save(
+            "camera_meta.json",
+            {
+                "observation_camera_map": {"main": "wrist_cam"},
+                "cameras": {
+                    "wrist_cam": {"intrinsic_K": [[100, 0, 5], [0, 100, 5], [0, 0, 1]]}
+                },
+            },
+            step=step,
+        )
+
+    config = tmp_path / "robot_config.yaml"
+    fixtures = Path(__file__).parent / "fixtures"
+    config.write_text(
+        "perception:\n"
+        "  calibration:\n"
+        f"    external: {fixtures / 'fr3_external_apriltag_eye_on_base.yaml'}\n"
+        f"    wrist: {fixtures / 'fr3_wrist_apriltag_ee_eye_on_hand.yaml'}\n"
+    )
+    set_robot_config_path(config)
+    try:
+        # Click on zero-hole center: recovers 0.55m foreground cleanly.
+        res_hole = back_project(row=5, col=5, camera="wrist", state=state).data
+        assert res_hole["depth_m"] == pytest.approx(0.55, abs=1e-4)
+        # Click right on object silhouette (row=6, col=6, half table 0.85m / half corn 0.55m):
+        # foreground cluster filter snaps to corn surface 0.55m instead of table 0.85m!
+        res_edge = back_project(row=6, col=6, camera="wrist", state=state).data
+        assert res_edge["depth_m"] == pytest.approx(0.55, abs=1e-4)
+        assert res_edge["depth_source"] == "window_5x5"
+    finally:
+        set_robot_config_path(None)
+
+
+def test_back_project_native_resolution_depth_and_plane_fallback(tmp_path: Path):
+    state = EnvState(tmp_path)
+    # 1) Native-resolution 40x40 depth mapped from 20x20 RGB with an all-zero hole
+    # on a black/transparent object -> falls back to calibrated tabletop ray intersection!
+    zero_depth = np.zeros((40, 40), dtype=np.float32)
+    with state.record_step(
+        state={"raw_base_state": {"tcp_pose": [0.5, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0]}}
+    ) as step:
+        state.save("wrist_depth.npy", zero_depth, step=step)
+        state.save(
+            "camera_meta.json",
+            {
+                "observation_camera_map": {"main": "wrist_cam"},
+                "cameras": {
+                    "wrist_cam": {
+                        "intrinsic_K": [[100, 0, 10], [0, 100, 10], [0, 0, 1]],
+                        "rgb_size": [20, 20],
+                    }
+                },
+            },
+            step=step,
+        )
+
+    config = tmp_path / "robot_config.yaml"
+    fixtures = Path(__file__).parent / "fixtures"
+    config.write_text(
+        "workspace:\n"
+        "  ee_pose_limit_min: [0.1, -0.5, 0.03, 3.0, -0.1, -1.0]\n"
+        "  ee_pose_limit_max: [1.0, 0.5, 0.6, 3.3, 0.1, 2.0]\n"
+        "perception:\n"
+        "  calibration:\n"
+        f"    external: {fixtures / 'fr3_external_apriltag_eye_on_base.yaml'}\n"
+        f"    wrist: {fixtures / 'fr3_wrist_apriltag_ee_eye_on_hand.yaml'}\n"
+    )
+    set_robot_config_path(config)
+    try:
+        res_plane = back_project(row=10, col=10, camera="wrist", state=state).data
+        assert "error" not in res_plane
+        assert res_plane["depth_source"] == "plane_fallback"
+        assert res_plane["point_base"][2] == pytest.approx(0.05, abs=1e-3)
+
+        # 2) Large 9x9 zero hole surrounded by valid native depth at 0.62m -> expanded window!
+        hole_depth = np.full((40, 40), 0.62, dtype=np.float32)
+        hole_depth[16:25, 16:25] = 0.0
+        state.save("wrist_depth.npy", hole_depth, step=0)
+        res_exp = back_project(row=10, col=10, camera="wrist", state=state).data
+        assert res_exp["depth_m"] == pytest.approx(0.62, abs=1e-4)
+        assert res_exp["depth_source"] == "expanded_window_11x11"
+    finally:
+        set_robot_config_path(None)
+
+
+def test_stateless_move_pose_with_orientation_and_symmetry(tmp_path, monkeypatch):
+    from scipy.spatial.transform import Rotation
+
+    from robots.franka.stateless import StatelessFrankaToolkit
+    from rpent.dashboard.events import NullDashboardEventSink
+
+    env = FakeEnv()
+    monkeypatch.setattr("robots.franka.toolkit.fingerprint", lambda: {})
+    monkeypatch.setattr(
+        env,
+        "get_robot_state",
+        lambda: {
+            "raw_base_state": {
+                "tcp_pose": [0.5, 0.0, 0.2, 0.0, 0.0, 0.0, 1.0],
+                "gripper_open": True,
+            }
+        },
+    )
+    toolkit = StatelessFrankaToolkit(
+        runtime_kwargs={
+            "env": env,
+            "task_description": "align and grasp",
+            "stateless_grounder": None,
+        },
+        dashboard_events=NullDashboardEventSink(),
+        memory=None,
+        state_output_dir=tmp_path,
+    )
+    try:
+        monkeypatch.setattr("rpent.utils.logging._output_dir", tmp_path)
+        res = toolkit.execute_tool(
+            "move_pose",
+            {"position_xyz": [0.52, 0.0, 0.2], "target_yaw": 2.9},
+        )
+        assert not res.is_error
+        # 2.9 rad (~166 deg) with open parallel jaw canonicalizes by pi to ~-0.24 rad.
+        assert res.data["result"]["symmetry_flipped"] is True
+        assert abs(float(env.rotations[0][2])) < 0.3
+        # Reject passing both quaternion_xyzw and target_yaw.
+        bad = toolkit.execute_tool(
+            "move_pose",
+            {
+                "position_xyz": [0.52, 0.0, 0.2],
+                "target_yaw": 0.5,
+                "quaternion_xyzw": Rotation.identity().as_quat().tolist(),
+            },
+        )
+        assert bad.is_error
     finally:
         toolkit.close()
