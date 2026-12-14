@@ -1,34 +1,42 @@
-# Copy to ~/franka-native.yaml and fill in the installation-specific values.
+# Single-arm Franka with a Robotiq gripper, Femto and RealSense.
 robot:
-  ip: null
+  ip: 172.16.0.2
   backend: franky
+  realtime_config: enforce
   end_effector:
     type: robotiq
-    connection: null  # /dev/serial/by-id/...
+    connection: /dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAASNG0H-if00-port0
 
 cameras:
   devices:
     wrist_1:
+      serial: '254322070894'
       type: realsense
-      serial: null  # Quote numeric serial numbers.
       main: true
     third_person:
+      serial: CL89562006E
       type: femto
-      serial: null
 
 workspace:
   # [x, y, z, roll, pitch, yaw] in meters and radians, in the base frame.
-  ee_pose_limit_min: null
-  ee_pose_limit_max: null
+  target_ee_pose: [0.65875577, 0.04438992, 0.07458871, 2.94857731, -0.0676843, -0.18130717]
+  reset_ee_pose: [0.65875577, 0.04438992, 0.27458871, 2.94857731, -0.0676843, -0.18130717]
+  ee_pose_limit_min: [0.15875577, -0.45561008, 0.03458871, 3.18, 0.018, -0.83]
+  ee_pose_limit_max: [1.15875577, 0.54438992, 0.4857623439194958, 3.22, 0.058, 2.33]
 
 perception:
   calibration:
-    external: ~/.ros/easy_handeye/fr3_external_apriltag_eye_on_base.yaml
-    wrist: ~/.ros/easy_handeye/fr3_wrist_apriltag_ee_eye_on_hand.yaml
+    external: ~/lento/RPent/robots/franka/config/calibration/femto-left-base-20261213.yaml
+    wrist: ~/lento/RPent/robots/franka/config/calibration/wrist-d435-254322070894-to-ee-20261208.yaml
 
 native:
-  robot_urdf: null
-  orbbec_sdk: /opt/OrbbecSDK
-  # femto_bridge: /path/to/prebuilt/femto_record_stream
-  femto_rotation_deg: 0  # 180 for an upside-down camera.
-  grasp_tcp_flange_xyz_m: null  # Measured pad center [x, y, z] in the flange frame.
+  femto_rotation_deg: 0
+  # Optional prebuilt bridge for this host.
+  # femto_bridge: ~/lento/RPent/.venv-franka-real/bin/femto_record_stream
+  grasp_tcp_flange_xyz_m: [0.0, 0.0, 0.15]
+  orbbec_sdk: ~/lento/.rpent-xr-franka/orbbec-sdk-v2.10.6
+  gripper_speed_register: 32
+  gripper_force_register: 32
+  global_depth_offset_base_m: [0.0, 0.0, 0.0]
+  global_grasp_offset_base_m: [0.0, 0.0, 0.0]
+  robot_urdf: ~/lento/RPent-XR/launchers/franka/assets/fr3_left_robot.urdf
